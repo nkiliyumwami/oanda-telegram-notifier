@@ -49,7 +49,6 @@ def send_tg(text: str, preview=False, retries=4):
                 return True
             if r.status_code in (429, 500, 502, 503, 504):
                 time.sleep(backoff); backoff *= 1.7; continue
-            # other errors: log quietly
             return False
         except requests.RequestException:
             time.sleep(backoff); backoff *= 1.7
@@ -169,6 +168,7 @@ def msg_info(tx, label=None):
     return "\n".join(body)
 
 def build_message_from_transaction(tx):
+    """Return a formatted message string or None (to suppress uninteresting events)."""
     ttype = tx.get("type")
     if ttype == "ORDER_FILL":
         if tx.get("tradeOpened"): return msg_open(tx)
@@ -177,9 +177,12 @@ def build_message_from_transaction(tx):
     if ttype == "TAKE_PROFIT_ORDER_FILLED":        return msg_tp_sl(tx, "Take Profit Hit")
     if ttype == "STOP_LOSS_ORDER_FILLED":          return msg_tp_sl(tx, "Stop Loss Hit")
     if ttype == "TRAILING_STOP_LOSS_ORDER_FILLED": return msg_tp_sl(tx, "Trailing SL Hit")
-    if ttype in ("ORDER_CANCEL","ORDER_REISSUE"):  return msg_info(tx, ttype.replace("_"," ").title())
-    brief = {k: tx.get(k) for k in ['instrument','time','type','price','units','pl','realizedPL','id']}
-    return f"{bold('Event')}: {safe(ttype)}\n{mono(json.dumps(brief, indent=2))}"
+    if ttype in ("ORDER_CANCEL","ORDER_REISSUE"):
+        if SHOW_CANCELS:
+            return msg_info(tx, ttype.replace("_"," ").title())
+        return None
+    # Suppress everything else (e.g., MARKET_ORDER, LIMIT_ORDER, etc.)
+    return None
 
 # ========= Backfill / state =========
 LAST_TX_ID = None
@@ -238,7 +241,7 @@ def fetch_since(last_id):
             send_tg(f"⚠️ Backfill error: {e}")
         return []
 
-# ========= Streaming (HTTP chunked, NOT WebSocket) =========
+# ========= Streaming (HTTP chunked) =========
 def stream_transactions():
     url = f"{STREAM_BASE}/accounts/{OANDA_ACCOUNT_ID}/transactions/stream"
     headers = {"Authorization": f"Bearer {OANDA_API_KEY}"}
@@ -257,21 +260,11 @@ def stream_transactions():
                 if already_processed(tx):
                     continue
 
-                # record id first so we won't re-send on crash
+                # record first so we don't re-send on crash
                 record_tx_id(tx)
 
-                ttype = tx.get("type")
-                interesting = {
-                    "ORDER_FILL",
-                    "TAKE_PROFIT_ORDER_FILLED",
-                    "STOP_LOSS_ORDER_FILLED",
-                    "TRAILING_STOP_LOSS_ORDER_FILLED",
-                }
-                if SHOW_CANCELS:
-                    interesting |= {"ORDER_CANCEL", "ORDER_REISSUE"}
-
-                if ttype in interesting:
-                    msg = build_message_from_transaction(tx)
+                msg = build_message_from_transaction(tx)
+                if msg:  # only send interesting events
                     print(msg, flush=True)
                     send_tg(msg)
 
@@ -318,7 +311,7 @@ def get_updates_and_reply_status():
 
 # ========= Main =========
 if __name__ == "__main__":
-    # load persisted id; seed to most recent so we don't dump historical backlog
+    # seed/persist last id so we don't dump history
     load_last_id()
     if LAST_TX_ID is None:
         seeded = latest_tx_id()
@@ -335,31 +328,36 @@ if __name__ == "__main__":
         try:
             # backfill before connecting so we never miss prior events
             for tx in fetch_since(LAST_TX_ID):
-                if already_processed(tx):
+                if already_processed(tx): 
                     continue
                 record_tx_id(tx)
-                send_tg(build_message_from_transaction(tx))
+                msg = build_message_from_transaction(tx)
+                if msg:
+                    send_tg(msg)
 
-            # then stream (HTTP chunked, reliable)
+            # then stream
             stream_transactions()
 
-        except requests.RequestException as e:
+        except requests.RequestException:
             if not QUIET_RECONNECT:
-                send_tg(f"⚠️ Stream error, reconnecting in 5s…")
-            # catch up any missed events
+                send_tg("⚠️ Stream error, reconnecting in 5s…")
             for tx in fetch_since(LAST_TX_ID):
-                if already_processed(tx):
+                if already_processed(tx): 
                     continue
                 record_tx_id(tx)
-                send_tg(build_message_from_transaction(tx))
+                msg = build_message_from_transaction(tx)
+                if msg:
+                    send_tg(msg)
             time.sleep(5)
 
-        except Exception as e:
+        except Exception:
             if not QUIET_RECONNECT:
-                send_tg(f"❌ Unexpected error, reconnecting in 10s…")
+                send_tg("❌ Unexpected error, reconnecting in 10s…")
             for tx in fetch_since(LAST_TX_ID):
-                if already_processed(tx):
+                if already_processed(tx): 
                     continue
                 record_tx_id(tx)
-                send_tg(build_message_from_transaction(tx))
+                msg = build_message_from_transaction(tx)
+                if msg:
+                    send_tg(msg)
             time.sleep(10)
